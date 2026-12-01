@@ -1,3 +1,24 @@
+## 3
+Your normal daily workflow and commands are **unchanged**:
+
+- **Pre-flight & Morning Launch:**
+  - `python3 engines/liquidity_vwap/forward_test_runner.py`
+  - `python3 morning_launch.py --dry-run`
+  - `python3 morning_launch.py --attach`
+- **Mid-day Recovery & Health Check:**
+  - `python3 morning_launch.py --liq-vwap-only`
+  - `python3 morning_launch.py --no-restart`
+  - `python3 engines/liquidity_vwap/live_runner.py ...`
+  - `./status.sh`
+- **`tmux` Session & Window Names:**
+  - Session `algo_sess0` with windows `options`, `equity`, and `liq_vwap` works identically—[morning_launch.py](file:///wsl.localhost/Ubuntu/home/zahsay/trading-projects/option-trailing-algo/morning_launch.py#L116-L118) automatically launches the moved scripts inside each pane.
+- **Output Logs & State Files:**
+  - `v3_paper_trades_log.csv`, `equity_paper_trades_log.csv`, `logs/liquidity_vwap_telemetry.jsonl`, `logs/active_options_config.json`, and `daily_targets.json` remain in the exact same locations (the only difference is `forward_test_runner.py` now writes to `logs/forward_test_telemetry.jsonl` so it no longer pollutes `logs/liquidity_vwap_telemetry.jsonl`).
+
+The **only** difference is if you ever run the Options or Equity scripts **manually** outside `morning_launch.py`, in which case you pass their new `engines/...` paths (as updated in [docs/DAILY_LAUNCH_CHEATSHEET.md](file:///wsl.localhost/Ubuntu/home/zahsay/trading-projects/option-trailing-algo/docs/DAILY_LAUNCH_CHEATSHEET.md)):
+- `python3 engines/options_momentum/engine.py` / `screener.py`
+- `python3 engines/equity_intraday/engine.py` / `screener.py`
+---
 ## 2
 No changes to your daily operational workflow or commands. Everything documented in `docs/DAILY_LAUNCH_CHEATSHEET.md` works identically—`morning_launch.py` and `./status.sh` handle the refactored `engines/` paths automatically behind the scenes.
 
