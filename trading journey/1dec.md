@@ -1,3 +1,28 @@
+## 2
+No changes to your daily operational workflow or commands. Everything documented in `docs/DAILY_LAUNCH_CHEATSHEET.md` works identically—`morning_launch.py` and `./status.sh` handle the refactored `engines/` paths automatically behind the scenes.
+
+### Daily Workflow Summary (Unchanged)
+
+1. **Before `09:30 AM` IST:**
+* Start `openalgo` in `tmux` and authenticate Fyers on `[http://127.0.0.1:5000](http://127.0.0.1:5000)` (keep **Analyzer Mode ON**).
+* Seed tomorrow's (`2026-12-02`) `PDH` & `PDL` in `logs/pdh_pdl_cache.json` for `NIFTY` and `SENSEX`.
+
+
+2. **Staggered Launch (`09:30 AM` IST):**
+```bash
+cd ~/trading-projects/option-trailing-algo && source venv/bin/activate
+python3 morning_launch.py --liq-vwap-only
+sleep 20
+python3 morning_launch.py --no-restart
+./status.sh
+
+```
+
+
+3. **Monitor & EOD:**
+* Check live health anytime with `./status.sh` or `tmux capture-pane -pt algo_sess0:<window> -S -15`.
+* Engines auto-exit at `13:30` (`options`, `equity`) and `15:15` (`liq_vwap`), followed by your EOD `./status.sh` and `logs/` audit.
+---
 ## 1
 Your telemetry log shows two distinct runs plus a clear insight into why `liq_vwap` detected 7 afternoon sweeps without pulling the trigger—and why your feature branch is ready to merge.
 
