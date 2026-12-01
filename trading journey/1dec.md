@@ -1,5 +1,79 @@
-That was a clean, textbook end-to-end paper run across all three engines with **zero HTTP 429 errors**, **zero dead-feed stalls**, and clean EOD exits at `13:30` (`options`, `equity`) and `15:15` (`liq_vwap`).
+## 1
+Your telemetry log shows two distinct runs plus a clear insight into why `liq_vwap` detected 7 afternoon sweeps without pulling the trigger—and why your feature branch is ready to merge.
 
+---
+
+### 1. Telemetry Log Breakdown (`logs/liquidity_vwap_telemetry.jsonl`)
+
+#### A. Morning Verification Run (`10:40:15` — `"mode": "FORWARD_TEST"`)
+
+* Those first 10 lines (`T01` +`₹4,875.00` on `NIFTY03DEC2625500CE` and `T02` +`₹8,905.00` on `NIFTY03DEC2625500PE`) were written when Antigravity ran `forward_test_runner.py` to verify the engine after patching. They are synthetic test records, not live market fills.
+
+#### B. Live Afternoon Paper Session (`10:45:48` to `15:15:00` — `"mode": "PAPER"`, `SENSEX`)
+
+Look at how cleanly the state machine behaved during the `13:30–14:45` IST window:
+
+| Time (IST) | Level Swept | Sweep Extreme | Outcome (`6 min` later) | Why It Expired Safely |
+| --- | --- | --- | --- | --- |
+| **13:31** | `FSL_1024` (`84432.04`) | `84399.05` | `SWEEP_EXPIRED` (`13:37`) | Price failed to reclaim back above `84432.04` within 5 bars (continued lower). |
+| **13:38** | `FSH_1057` (`84419.17`) | `84459.84` | `SWEEP_EXPIRED` (`13:44`) | Rejected reclaim below `84419.17` within 5 bars. |
+| **14:02** | `FSL_1031` (`84364.15`) | `84336.04` | `SWEEP_EXPIRED` (`14:08`) | No 1m confirmation close back above `84364.15`. |
+| **14:09** | `FSH_1133` (`84353.61`) | `84422.38` | `SWEEP_EXPIRED` (`14:15`) | Price stayed above swept high (trending up toward VWAP `84709.70`, no reversal). |
+| **14:16** | `FSH_1105` (`84407.83`) | `84464.32` | `SWEEP_EXPIRED` (`14:22`) | Continued drifting up without breaking back below `84407.83`. |
+| **14:23** | `FSH_1158` (`84339.07`) | `84388.55` | `SWEEP_EXPIRED` (`14:29`) | No 1m confirmation close below `84339.07` within 5 bars. |
+| **14:30** | `FSH_1117` (`84443.00`) | `84491.17` | Expired after `14:36` | Sensex grinded steadily higher (`84427` -> `84677`) instead of snapping back below swept highs. |
+
+* **Key Takeaway:** Every single afternoon sweep occurred during a slow directional grind where price poked through a prior swing high (`FSH_1057` -> `FSH_1133` -> `FSH_1105` -> `FSH_1158` -> `FSH_1117`) and **kept grinding higher** rather than snapping back. The 5-bar `SWEEP_EXPIRED` filter did its exact job—preventing you from shorting (buying PEs) into a slow afternoon uptrend.
+
+*(One minor hygiene improvement to add later: separate `forward_test_runner.py` telemetry to `logs/forward_test_telemetry.jsonl` so synthetic verification runs never mix into live `logs/liquidity_vwap_telemetry.jsonl`.)*
+
+---
+
+### 2. Merging `feat/vwap-ema-confluence-auto` Safely
+
+You have completed a full zero-429 live paper session across all three engines (`v3_momentum_engine.py`, `equity_intraday_engine.py`, and `engines/liquidity_vwap/live_runner.py`). Merging `feat/vwap-ema-confluence-auto` into your main branch (`main` or `dev`) now is completely appropriate.
+
+#### Step-by-Step Merge Commands (Run in WSL)
+
+```bash
+cd ~/trading-projects/option-trailing-algo
+
+# 1. Verify tmux sessions are stopped and check untracked/modified files
+tmux ls 2>/dev/null || echo "No tmux sessions running"
+rm -rf liquidity_vwap_engine/
+git status
+
+```
+
+```bash
+# 2. Stage and commit all hardened code + unified cheatsheet on the feature branch
+git add broker_adapter.py v3_momentum_engine.py equity_intraday_engine.py \
+        strike_screener.py equity_screener.py morning_launch.py config.py \
+        status.sh engines/liquidity_vwap/ docs/DAILY_LAUNCH_CHEATSHEET.md \
+        logs/pdh_pdl_cache.json
+git commit -m "Complete multi-engine Fyers 429 hardening, WS quote unwrapping, auto-rotation, and Liquidity VWAP engine"
+
+```
+
+```bash
+# 3. Check your base branch name (main or dev) and merge cleanly
+git branch -a
+git checkout main   # (or 'git checkout dev' if dev is your active integration branch)
+git pull origin main
+git merge --no-ff feat/vwap-ema-confluence-auto -m "Merge feat/vwap-ema-confluence-auto: 3-engine zero-429 OpenAlgo architecture"
+git push origin main
+
+```
+
+---
+
+### 3. Before Tomorrow Morning's Session (Wednesday, Dec 2, 2026)
+
+1. **Seed `2026-12-02` `PDH` / `PDL` in `logs/pdh_pdl_cache.json`:**
+Save today's (`2026-12-01`) actual daily High and Low for **both `NIFTY` and `SENSEX**` under `"2026-12-02"`.
+2. **Expect Automatic `NIFTY` Rotation Tomorrow:**
+Tomorrow (`Dec 2`), `SENSEX03DEC26` drops to **1 DTE** (below `MIN_DTE = 2`), so `strike_screener.py --auto` and `live_runner.py --auto` will automatically select **`NIFTY` (`08DEC26` or next expiry >= 2 DTE, `NFO`, Qty `65`)**.
+---
 ### End-of-Day Session Summary (Dec 1, 2026)
 
 * **`liq_vwap` (`algo_sess0:2`):** Streamed `BSE_INDEX:SENSEX` (`03DEC26`, 2 DTE) smoothly through `15:14:27` (`SENSEX 84677.13 | VWAP 84709.70`) and exited cleanly at `[EOD] Reached 15:15 IST square-off. Exiting.` without triggering a low-probability afternoon trade.
