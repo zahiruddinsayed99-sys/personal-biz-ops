@@ -1,441 +1,94 @@
-## Update 2
-I've reviewed this proposed EOD fix list against the terminal outputs you shared earlier and your SwingPilot operating specifications.
+Makes complete sense—at 2:32 PM IST, `liq_vwap`'s afternoon sweep window (`13:30–14:45` IST) is nearly done anyway, and starting the 9-commit refactor now gives you a clean runway before tomorrow's session.
 
-**My assessment: The three proposed fixes are technically sensible and worth implementing, but there are a few important details to correct before changing the code.**
+### 1. Safe Shutdown & EOD Reconciliation (`WSL Ubuntu`)
 
-I agree with the overall approach: no strategy redesign, no unnecessary changes to Liquidity VWAP, and no mid-session code modification.
+Run these commands in order so `liq_vwap` shuts down gracefully before OpenAlgo stops, and confirm no open positions or pending orders remain:
 
-# **1. EOD fix review**
+```bash
+cd ~/trading-projects/option-trailing-algo
 
-**Fix 1 – Equity Freeze Box**
+# 1. Check current engine status & capture final liq_vwap pane
+./status.sh
+tmux capture-pane -pt algo_sess0:liq_vwap -S -20
 
-High priority
+# 2. Gracefully stop liq_vwap first, then kill algo_sess0, then openalgo
+tmux send-keys -t algo_sess0:liq_vwap C-c
+sleep 2
+tmux kill-session -t algo_sess0
+tmux send-keys -t openalgo C-c
+sleep 2
+tmux kill-session -t openalgo
 
-Agree – subject to timestamp verification
+# 3. Back up config and today's logs before editing code
+mkdir -p backups/2026-12-02_pre_refactor
+cp config.py backups/2026-12-02_pre_refactor/
+cp -r logs backups/2026-12-02_pre_refactor/
 
-The TCS Base Low changed from ₹2,525 to ₹2,517 while the Base High remained ₹2,550.20.
-
-If these updates occurred after 11:00 AM, the Freeze Box is not behaving as intended.
-
-**Fix 2 – Options premium cap**
-
-High priority
-
-Strongly agree
-
-The reported entry premium of ₹101.35 exceeds the configured upper premium limit of ₹84.62 for a 65-unit lot.
-
-**Fix 3 – Daily risk headroom**
-
-High priority
-
-Strongly agree
-
-Only ₹114.75 of the ₹1,200 daily loss allowance remained after the first trade.
-
-**Liquidity VWAP**
-
-No change proposed
-
-No new Liquidity VWAP code change is justified by the evidence currently shared. Its complete session logs have not been provided for independent verification.
-
-# **2. Technical corrections to the three fixes**
-
-## **Fix 1: Equity Freeze Box must lock at 11:00 AM**
-
-Your proposed logic is correct, but I recommend implementing it carefully.
-
-**Expected behaviour:**
-
-| Time          | Freeze Box behaviour              |
-| ------------- | --------------------------------- |
-| Before 10:15  | No box calculation                |
-| 10:15–10:59   | Collect eligible 3-minute candles |
-| 11:00 onwards | Freeze Base High and Base Low     |
-| After 11:00   | Never expand the locked box       |
-
-For example:
-
-**TCS – Expected Freeze Box**
-
-| Parameter | Locked value |
-| --------- | ------------ |
-| Base High | ₹2,550.20    |
-| Base Low  | ₹2,525.00    |
-
-Must remain unchanged after 11:00
-
-Recommended implementation requirements:
-
-1. Use candle timestamps in IST, not the time at which a candle happens to be processed.
-2. Include only candles satisfying `10:15 <= candle_ts < 11:00`.
-3. Once the complete window is processed, set a permanent `freeze_box_locked = True` for that session.
-4. Ignore subsequent candles for box calculation.
-5. Do not reset the box during normal market operation.
-
-One additional safeguard: if a delayed candle belonging to the valid window arrives after 11:00, handle it deterministically before finalizing the box. Don't accidentally freeze an incomplete range.
-
-**Acceptance test:** Replay the same TCS data and verify that Base High/Low remain identical after 11:00.
-
-## **Fix 2: Options premium cap must be enforced at order time**
-
-This is particularly important.
-
-Your configured capital range is ₹4,000–₹5,500 per lot.
-
-For NIFTY lot size 65:
-
-\\[ Premium\_{\max} = \frac{5500}{65} = ₹84.62 \\]
-
-The reported entry:
-
-\\[ ₹101.35 \times 65 = ₹6,587.75 \\]
-
-Capital limit violated
-
-| Parameter                  | Amount    |
-| -------------------------- | --------- |
-| Permitted maximum          | ₹5,500    |
-| Actual reported deployment | ₹6,587.75 |
-| Excess capital             | ₹1,087.75 |
-| Excess percentage          | 19.78%    |
-
-### **Required correction**
-
-The engine must perform the capital check immediately before submitting the order.
+# 4. Confirm clean git state on feat/eod-hardening-and-strategy-v2
+git status -s
+git branch -v
 
 ```
-actual_premium = validated_order_pricerequired_capital = actual_premium * lot_quantityif required_capital > MAX_CAPITAL_PER_LOT:    reject_entry()
-```
 
-This is conceptual logic; actual implementation must use the project's existing order-sizing and price-validation functions.
+*(Also verify in your OpenAlgo / Fyers dashboard that Analyze/Paper positions and pending orders are completely flat.)*
 
-**One important correction to the proposed auto-step-down idea:**
-
-Don't automatically change from 25300 PE to 25250 PE or 25200 PE and place an order.
-
-A different strike has different premium, delta, liquidity and spread. It must pass all original strategy conditions again.
-
-My preferred V1 implementation:
-
-- Reject an entry above the capital cap.
-- Record rejection reason.
-- Continue scanning only if the existing strategy permits it.
-- Never bypass volume, EMA or other entry conditions to force an order.
-
-## **Fix 3: Daily loss headroom protection**
-
-This is the most important risk-management improvement.
-
-Your first trade:
-
-| Parameter          | Value     |
-| ------------------ | --------- |
-| Daily loss limit   | ₹1,200    |
-| Realized net loss  | ₹1,085.25 |
-| Remaining headroom | ₹114.75   |
-| Loss utilization   | 90.44%    |
-
-Now consider the reported entry and SL:
-
-\\[ (101.35-85.54)\times65 = ₹1,027.65 \\]
-
-This is the approximate initial premium-based risk before charges and slippage.
-
-The actual net loss was ₹1,085.25.
-
-A second similar trade could easily exceed the daily loss cap.
-
-### **Required implementation logic**
-
-```
-remaining_headroom = DAILY_LOSS_CAP + daily_net_pnlif remaining_headroom <= 0:    halt_new_entries()elif estimated_trade_risk >= remaining_headroom:    halt_new_entries()else:    allow_entry_check()
-```
-
-Here `daily_net_pnl` is negative after a loss.
-
-For production implementation, `estimated_trade_risk` should include:
-
-- Entry-to-stop premium risk.
-- Lot quantity.
-- Expected charges.
-- A conservative slippage allowance.
-
-Also, actual realized P&L must be reconciled with broker fills.
-
-**Important:** If the existing daily kill-switch only checks realized losses after a trade closes, that is not sufficient. It must prevent a new trade whose planned risk can breach the remaining allowance.
-
-# **3. Liquidity VWAP – should we modify anything?**
-
-My recommendation is unchanged.
-
-Keep existing engine unchanged
-
-The proposed report says:
-
-- 11:30 AM transition to fresh fractal marking.
-- FSH/FSL levels for the afternoon sweep window.
-- 13:30–14:45 afternoon sweep opportunity.
-
-This is consistent with the documented operating schedule.
-
-For the optional 11:35 AM check:
-
-```
-tmux capture-pane -pt algo_sess0:liq_vwap -S -10
-```
-
-Check whether the engine continues normally and starts marking new swings.
-
-Do not modify `live_runner.py` merely because the other two engines need fixes.
-
-# **4. Final locked EOD implementation specification**
-
-I recommend treating the following as the approved scope for the next code-maintenance session.
-
-| Priority | File                            | Change                                      | Acceptance criteria                                      |
-| -------- | ------------------------------- | ------------------------------------------- | -------------------------------------------------------- |
-| P1       | `equity_intraday/engine.py`     | Freeze Box timestamp and locking correction | No range changes after 11:00                             |
-| P1       | `options_momentum/engine.py`    | Premium capital validation at order trigger | Never exceed ₹5,500/lot                                  |
-| P1       | `options_momentum/engine.py`    | Daily risk headroom guard                   | Reject trade if planned risk exceeds remaining allowance |
-| P2       | `liquidity_vwap/live_runner.py` | No strategy changes                         | Existing behaviour preserved                             |
-
-## **5. Required testing before deployment**
-
-Don't directly modify the production-running version and immediately restart.
-
-Run these tests after market close:
-
-| Test                             | Expected result                                 |
-| -------------------------------- | ----------------------------------------------- |
-| Equity candles before 11:00      | Base High/Low calculated                        |
-| Equity candles after 11:00       | Base remains locked                             |
-| Option premium ₹84.00            | Capital check passes                            |
-| Option premium ₹84.63            | Capital check rejects                           |
-| Daily loss -₹1,085.25; risk ₹100 | Reject if all-in estimated risk exceeds ₹114.75 |
-| Daily loss -₹1,085.25; risk ₹150 | Reject                                          |
-| Daily loss -₹1,200               | Halt all new entries                            |
-| Liquidity VWAP regression        | Existing logic unchanged                        |
-
-Also test restart/recovery behaviour: a restarted Equity engine must not accidentally rebuild a different Freeze Box after 11:00.
-
-# **6. My final recommendation**
-
-## **SwingPilot – EOD decision**
-
-Approved scope for code audit
-
-**Fix after market close:**
-
-1. Equity Freeze Box locking.
-2. Options capital ceiling.
-3. Options daily risk headroom.
-
-**Keep unchanged:**
-
-- Liquidity VWAP strategy.
-- Existing sweep/reclaim logic.
-- Existing entry indicators and time windows.
-- Overall three-engine architecture.
-
-One last precaution: the evidence establishes the reported symptoms, but the exact root causes still need confirmation from the current source code and timestamped logs. Don't assume these are already proven code defects.
-
-**My suggested next step:** After 3:30 PM IST, take a backup of the current Git branch and share these three files:
-
-```
-engines/equity_intraday/engine.py
-engines/options_momentum/engine.py
-engines/liquidity_vwap/live_runner.py
-```
-
-I can then prepare a line-by-line source-code audit, exact correction plan, regression tests and implementation instructions without redesigning SwingPilot or disturbing the existing Liquidity VWAP strategy.
 ---
-Both engines are executing cleanly with zero rate-limit issues, though there are two specific behaviors in the logs worth noting:
 
-### 1. Options Engine (`algo_sess0:options`) — Entry & Stop-Loss Review
+### 2. Ready-to-Paste Implementation Prompt for Antigravity
 
-* **Trade Execution:** Your paper-mode `NO_DEPTH` bypass and on-demand depth check worked end-to-end. It entered `NIFTY08DEC2625300PE` (`65` qty) around **`₹101.35`** (implied by `SL: 85.54` at `-15.6%` / `1.5R BE: 125.06`) and exited cleanly on the initial stop-loss at **`₹85.50`** (`Net P&L: ₹-1,085.25`, `Daily P&L: ₹-1,085.25`, `Trades: 1`).
-* **Entry Price vs. Band Observation:** Notice the fill occurred around `₹101.35`, which is above your configured `₹61.54–₹84.62` (`₹4,000–₹5,500/lot`) sweet-spot band—likely because `25300PE` rallied past `₹84.62` on the breakout candle while `25250PE` or `25200PE` was still inside the band. Also, because your `Daily Loss Cap` is `₹-1,200` and current `Daily P&L` is `₹-1,085.25` (within `₹114.75` of the cap), verify whether the engine's risk guard pauses new entries or sizes safely for the remainder of the `13:30` window.
+Once `tmux` is stopped and backups are saved, paste this prompt directly into Antigravity to execute all **9 commits** on `feat/eod-hardening-and-strategy-v2` with pre-coding root-cause analysis, unit tests, and regression validation:
 
-### 2. Equity Engine (`algo_sess0:equity`) — Freeze Box Bug on `TCS`
+```text
+You are working in ~/trading-projects/option-trailing-algo on branch `feat/eod-hardening-and-strategy-v2` in Paper / Analyze Mode ONLY (do NOT deploy live).
 
-Look closely at the `TCS` lines in `algo_sess0:equity`:
+First, verify `git status` and `git branch -v` (confirm we are on `feat/eod-hardening-and-strategy-v2`, NOT `feat/vwap-ema-confluence-auto`).
 
-* `10:15`–`11:00` Freeze Box was supposed to freeze at `11:00 AM`, yet `TCS`'s `Base Low` kept expanding downward **after `11:00 AM**`:
-* `Freeze Box: [2525.00 - 2550.20]` -> `[2522.50 - 2550.20]` -> `[2518.60 - 2550.20]` -> `[2517.00 - 2550.20]`
+Before writing code, inspect the relevant files and produce a concise pre-coding audit covering exact root cause, file/line references, existing behavior, proposed fix, side-effect risks, and test plan for each workstream.
 
+Then implement the following 9 atomic commits sequentially on `feat/eod-hardening-and-strategy-v2` (one separate git commit per item, each compiled with `python3 -m py_compile` and verified with targeted unit + regression tests):
 
-* **Why `TCS` Missed a Short Entry:** Because the `10:15–11:00` Freeze Box window did not lock its `Base Low` at `11:00:00` (it kept updating `min(low)` as `TCS` broke down from `2525.00` to `2517.00` below `VWAP ₹2548.44`), `TCS` dragged its own floor down instead of triggering a short breakdown below `2525.00`. `RELIANCE` (`[1342.00 - 1347.70]`) and `TITAN` (`[4602.70 - 4613.60]`) stayed locked properly because neither broke their range.
+### TRACK A — OPERATIONAL, RISK-CONTROL & FEED-HEALTH HARDENING (Commits 1–5)
+1. **Commit 1 (WS-1 — Equity Freeze Box Timestamp Lock | `engines/equity_intraday/engine.py`):**
+   - Build Freeze Box strictly from finalized 3m candles where `10:15:00 <= candle_ts < 11:00:00` (using actual Asia/Kolkata candle timestamp, never wall-clock processing time).
+   - Lock `Base High` and `Base Low` immediately at `11:00:00` IST; ignore late or duplicate candles once locked.
+   - Reconstruct the Freeze Box from eligible historical bars on post-11:00 restart; if historical data is insufficient, log the failure and block dependent entries.
 
-### Recommended Actions
+2. **Commit 2 (WS-2 — Equity Dead-Feed Failsafe State Machine | `engines/equity_intraday/engine.py`):**
+   - Audit the 30 Nov 2026 `INFY` `FAILSAFE_DEAD_FEED` exit first.
+   - Implement a per-symbol 4-state feed-health machine (`FEED_LIVE`, `FEED_STALE`, `FEED_RECOVERING`, `FEED_DEAD`) tracking both exchange tick timestamp and local receive timestamp.
+   - Reject zero/negative/invalid LTP; block new entries and SL/trailing-stop calculations on stale ticks; recover via the approved feed path; if persistent dead feed occurs with an open position, invoke protective exit and verify order response + broker position status before marking closed.
 
-1. **Leave `options` and `liq_vwap` untouched** for the rest of today's session (`options` will auto-close at `13:30`; `liq_vwap` shifts to marking fractal swings at `11:30` for the `13:30–14:45` afternoon window).
-2. **EOD Fix for `engines/equity_intraday/engine.py`:** After `13:30` (or at EOD), inspect the `10:15–11:00` Freeze Box lock condition in `engines/equity_intraday/engine.py` so `base_high` and `base_low` strictly stop updating once `now >= 11:00:00` (e.g., if `10:15 <= candle_ts < 11:00` vs `now.time() < 11:00`), preventing a `11:03` breakdown candle from expanding the box instead of triggering the trade.
+3. **Commit 3 (WS-3 — Options Final Order-Trigger Capital Band Cap | `engines/options_momentum/engine.py`):**
+   - Re-validate `latest_valid_ltp * qty` against `[₹4,000, ₹5,500]` (`₹61.54–₹84.62` for 65 qty) inside the final order-execution path immediately before submitting an entry order (not only in `screener.py`).
+   - Default policy: SKIP the trade and log the rejection reason if out of band (do NOT perform forced/unfiltered OTM strike substitution).
 
-Check `tmux capture-pane -pt algo_sess0:liq_vwap -S -10` around **11:35 AM** to confirm `liq_vwap` transitions cleanly into afternoon swing marking.
----
-# chatgpt
-I've reviewed both terminal outputs. There is one important event: Options Momentum has completed its first NIFTY trade and exited at Stop Loss. The Equity engine is running and monitoring short-side opportunities.
+4. **Commit 4 (WS-4 — Options Pre-Trade Daily Loss Headroom Guard | `engines/options_momentum/engine.py`):**
+   - Compute `Remaining Headroom = abs(DAILY_LOSS_CAP) - max(0, -Daily P&L)` immediately before order submission.
+   - Require `Remaining Headroom >= Planned Full 1R Risk` (`(Entry - Initial SL) * Qty + estimated charges/slippage`), accounting for open-position and pending-order risk, releasing reserved risk if an order is rejected or cancelled, and preserving the existing daily kill switch independently.
 
-Let's review them separately.
-1. Options Momentum – Trade completed
-STOP LOSS EXECUTED
-Your engine traded:
-NIFTY 25300 PE
-Expiry: 08 DEC 2026 · Quantity: 65
-Exit price
-₹85.50
+5. **Commit 5 (WS-5 — Liquidity VWAP WebSocket Feed Health Watchdog | `broker_adapter.py`, `engines/liquidity_vwap/live_runner.py`):**
+   - Track per-symbol last valid tick timestamp (`30s` initial stale threshold during active market hours); log `[FEED STALE]` with symbol and tick age.
+   - Block stale cache values from updating levels or entry decisions; attempt controlled resubscription and REST fallback STRICTLY respecting the existing 60-second global REST cooldown (do NOT add a 15s REST poll bypass); confirm fresh WebSocket ticks before resuming normal processing.
 
-Stop loss
-₹85.54
+### TRACK B — STRATEGY PRECISION & CALENDAR UPGRADES (Commits 6–9)
+6. **Commit 6 (Options Midday Volume Calibration | `engines/options_momentum/engine.py`):**
+   - Keep strike-chart VWAP (`Close > Option VWAP`), `9 EMA > 21 EMA`, and `Close > Open`; keep `Vol >= 1.3x` SMA20 in Morning (`09:30–11:00` IST) and relax to `Vol >= 0.95x` SMA20 during Midday (`11:00–13:30` IST).
 
-Trade number
+7. **Commit 7 (Equity Bi-Directional Breakouts, Volume & ATR Filter | `engines/equity_intraday/engine.py`, `engines/equity_intraday/screener.py`):**
+   - Allow bi-directional breakout evaluation after `11:00` IST: `LONG` if `Close > Base High` and `Close > VWAP`; `SHORT` if `Close < Base Low` and `Close < VWAP`.
+   - Require `Breakout Candle Vol >= 1.2x` 20-bar Vol SMA on the 3m breakout close.
+   - In `screener.py`, filter out stocks that already exhausted `> 1.5x` 14-day ATR before `10:15` IST.
 
-1
+8. **Commit 8 (Liquidity VWAP Strike-Chart VWAP, 6–7 Bar Reclaim & Capital Band | `engines/liquidity_vwap/live_runner.py`, `engines/liquidity_vwap/engine.py`):**
+   - Replace synthetic equal-weight spot VWAP with pure spot liquidity levels (`PDH`, `PDL`, `FSH`, `FSL`) on the index chart, and validate strike-chart VWAP (`Close > Option VWAP`) on the chosen option strike before entry.
+   - Extend the sweep reclaim window from 5 to `6–7` 1m bars when sweep penetration exceeds the level by `>= 0.05%`.
+   - Select the closest-to-ATM option strike inside the `₹4,000–₹5,500/lot` capital band and enforce a `₹1,200` daily loss cap.
 
-Order status
-Success
+9. **Commit 9 (Lot-Size Calendar Rollover Guard | `config.py`, `engines/options_momentum/screener.py`):**
+   - Keep `SENSEX = 20` for all December 2026 expiries and automatically switch `SENSEX` lot size to `25` for expiries dated `>= 2027-01-01` (keeping `NIFTY = 65` unchanged).
 
+After completing all 9 commits, run full compilation (`python3 -m py_compile`), unit tests, regression tests, and a Paper/Analyze Mode smoke validation, and output a final report with all 9 commit SHAs and test results.
 
+```
 
-Realized net P&L
-−₹1,085.25
-Daily P&L: −₹1,085.25
-
-What happened?
-The engine continuously monitored the option premium:
-Premium	Unrealized P&L
-₹89.80	'-₹750.80
-₹87.50	'-₹900.20
-₹86.20	'-₹984.80
-₹85.60	'-₹1,023.80
-₹85.50	Exit executed
-
-The initial SL was ₹85.54.
-
-When the premium reached the stop level, the engine submitted a SELL order.
-[OPENALGO ORDER]
-SELL 65 NIFTY08DEC2625300PE @ ₹85.50
-
-[EXIT EXECUTED]
-Reason: STOP_LOSS (INITIAL_SL)
-Net P&L: ₹-1085.25
-
-
-My assessment: Stop-loss execution appears successful. The difference between SL ₹85.54 and execution ₹85.50 is just ₹0.04 per unit.
-One important P&L observation
-The earlier unrealized P&L at ₹85.60 was -₹1,023.80. At an exit price of ₹85.50, the corresponding gross loss would be approximately ₹1,030.30.
-
-The reported net loss is ₹1,085.25. The approximately ₹55 difference may be transaction charges and taxes. Verify this against the actual trade ledger before treating it as a calculation error.
-2. Daily loss limit – Important!
-Your documented Options Momentum configuration:
-- Maximum trades/day: 3
-- Daily maximum loss: ₹1,200
-Daily loss utilisation
-Realized loss
-
-₹1,085.25
-
-
-
-Remaining loss allowance
-₹114.75
-
-90.44% of daily loss limit used
-
-My recommendation: Do not allow another Options Momentum entry today unless the daily loss guard is confirmed to halt trading at the configured threshold. Do not reset or bypass the loss limit.
-3. Options engine – Current scanning status
-After the exit, this message appeared:
-[SCANNING 3M | NIFTY08DEC2625300PE]
-
-C:89.35
-VWAP:81.18
-9E:92.99
-21E:87.87
-Ext:-3.9%
-Vol:1.24x
-Spr:NO_DEPTH
-
-
-Let's decode it.
-Parameter	Value	Meaning
-Premium	₹89.35	Current option price
-VWAP	₹81.18	Premium above VWAP
-9 EMA	₹92.99	Short EMA
-21 EMA	₹87.87	Longer EMA
-Extension	'-3.9%	Below its reference EMA, according to engine calculation
-Volume	1.24x	Below required 1.30x
-Spread/depth	NO_DEPTH	Market depth unavailable
-
-No new entry confirmation
-Two observations:
-1. Volume is 1.24x, below the 1.30x requirement.
-2. Spr:NO_DEPTH indicates missing market-depth information.
-The engine is scanning, not reporting a new confirmed entry.
-4. Cash Equity engine – Review
-Running normally in supplied output
-Your three stocks:
-Stock	Latest close	VWAP	Position
-TCS	₹2,519.50	₹2,548.44	Below VWAP
-RELIANCE	₹1,345.50	₹1,348.33	Below VWAP
-TITAN	₹4,605.00	₹4,608.59	Below VWAP
-
-All three are trading below their respective VWAP values in the supplied snapshots.
-TITAN – Active short-side observation
-TITAN
-HUNTING SHORT
-Current LTP
-₹4,605.20
-
-VWAP
-₹4,608.57
-
-Base High
-
-₹4,613.60
-
-Base Low
-
-₹4,602.70
-
-
-
-Price is below VWAP and within the reported consolidation base.
-
-This is a short-side monitoring condition, not confirmation of an executed short trade.
-Something worth checking
-TCS Freeze Box Low changes across the supplied snapshots:
-- ₹2,525.00
-- ₹2,518.60
-- ₹2,517.00
-The Equity engine's documented Freeze Box is 10:15–11:00 AM.
-
-If these lines are from after 11:00 AM, the base should normally remain fixed if the intended logic is to freeze the completed range. This deserves a source-code check. If they are from before 11:00, the changing values may be normal.
-5. Overall engine audit
-Component	Assessment
-Options engine	Running
-Options trade	SL executed
-Options daily loss	Near limit
-Options next entry	Not confirmed
-Equity engine	Running
-TITAN	Hunting short
-TCS / RELIANCE	Below VWAP
-Liquidity VWAP	Not included in this latest output
-
-6. What I recommend now
-1. Do not restart any engine.
-2. Verify the NIFTY PE position is completely closed in OpenAlgo.
-3. Check the Options engine daily loss guard; it is very close to ₹1,200.
-4. Let Equity continue monitoring its configured setups.
-5. Check Liquidity VWAP separately when reviewing all three engines.
-6. Save today's Options trade as a Stop Loss event for forward-testing evaluation.
-One thing I'd particularly like to investigate: Whether the Options engine correctly prevents another trade when the remaining daily loss allowance is only ₹114.75.
-
-That is more important right now than trying to find another trade.
-
-Next verification
-Please share this command output:
-tail -n 40 v3_paper_trades_log.csv
-
-
-It will help us reconcile the actual entry price, exit price, charges, and net P&L with the engine's monitoring output. We should audit that before drawing conclusions about the strategy's performance.
+Once markets close at `15:30 IST`, we can also grab today's final `NIFTY` and `SENSEX` cash High/Low and seed `logs/pdh_pdl_cache.json` for **`2026-12-03`** so tomorrow morning starts cleanly on `NIFTY 08DEC26` (`MIN_DTE >= 2`).
