@@ -1,3 +1,255 @@
+## Update 2
+I've reviewed this proposed EOD fix list against the terminal outputs you shared earlier and your SwingPilot operating specifications.
+
+**My assessment: The three proposed fixes are technically sensible and worth implementing, but there are a few important details to correct before changing the code.**
+
+I agree with the overall approach: no strategy redesign, no unnecessary changes to Liquidity VWAP, and no mid-session code modification.
+
+# **1. EOD fix review**
+
+**Fix 1 – Equity Freeze Box**
+
+High priority
+
+Agree – subject to timestamp verification
+
+The TCS Base Low changed from ₹2,525 to ₹2,517 while the Base High remained ₹2,550.20.
+
+If these updates occurred after 11:00 AM, the Freeze Box is not behaving as intended.
+
+**Fix 2 – Options premium cap**
+
+High priority
+
+Strongly agree
+
+The reported entry premium of ₹101.35 exceeds the configured upper premium limit of ₹84.62 for a 65-unit lot.
+
+**Fix 3 – Daily risk headroom**
+
+High priority
+
+Strongly agree
+
+Only ₹114.75 of the ₹1,200 daily loss allowance remained after the first trade.
+
+**Liquidity VWAP**
+
+No change proposed
+
+No new Liquidity VWAP code change is justified by the evidence currently shared. Its complete session logs have not been provided for independent verification.
+
+# **2. Technical corrections to the three fixes**
+
+## **Fix 1: Equity Freeze Box must lock at 11:00 AM**
+
+Your proposed logic is correct, but I recommend implementing it carefully.
+
+**Expected behaviour:**
+
+| Time          | Freeze Box behaviour              |
+| ------------- | --------------------------------- |
+| Before 10:15  | No box calculation                |
+| 10:15–10:59   | Collect eligible 3-minute candles |
+| 11:00 onwards | Freeze Base High and Base Low     |
+| After 11:00   | Never expand the locked box       |
+
+For example:
+
+**TCS – Expected Freeze Box**
+
+| Parameter | Locked value |
+| --------- | ------------ |
+| Base High | ₹2,550.20    |
+| Base Low  | ₹2,525.00    |
+
+Must remain unchanged after 11:00
+
+Recommended implementation requirements:
+
+1. Use candle timestamps in IST, not the time at which a candle happens to be processed.
+2. Include only candles satisfying `10:15 <= candle_ts < 11:00`.
+3. Once the complete window is processed, set a permanent `freeze_box_locked = True` for that session.
+4. Ignore subsequent candles for box calculation.
+5. Do not reset the box during normal market operation.
+
+One additional safeguard: if a delayed candle belonging to the valid window arrives after 11:00, handle it deterministically before finalizing the box. Don't accidentally freeze an incomplete range.
+
+**Acceptance test:** Replay the same TCS data and verify that Base High/Low remain identical after 11:00.
+
+## **Fix 2: Options premium cap must be enforced at order time**
+
+This is particularly important.
+
+Your configured capital range is ₹4,000–₹5,500 per lot.
+
+For NIFTY lot size 65:
+
+\\[ Premium\_{\max} = \frac{5500}{65} = ₹84.62 \\]
+
+The reported entry:
+
+\\[ ₹101.35 \times 65 = ₹6,587.75 \\]
+
+Capital limit violated
+
+| Parameter                  | Amount    |
+| -------------------------- | --------- |
+| Permitted maximum          | ₹5,500    |
+| Actual reported deployment | ₹6,587.75 |
+| Excess capital             | ₹1,087.75 |
+| Excess percentage          | 19.78%    |
+
+### **Required correction**
+
+The engine must perform the capital check immediately before submitting the order.
+
+```
+actual_premium = validated_order_pricerequired_capital = actual_premium * lot_quantityif required_capital > MAX_CAPITAL_PER_LOT:    reject_entry()
+```
+
+This is conceptual logic; actual implementation must use the project's existing order-sizing and price-validation functions.
+
+**One important correction to the proposed auto-step-down idea:**
+
+Don't automatically change from 25300 PE to 25250 PE or 25200 PE and place an order.
+
+A different strike has different premium, delta, liquidity and spread. It must pass all original strategy conditions again.
+
+My preferred V1 implementation:
+
+- Reject an entry above the capital cap.
+- Record rejection reason.
+- Continue scanning only if the existing strategy permits it.
+- Never bypass volume, EMA or other entry conditions to force an order.
+
+## **Fix 3: Daily loss headroom protection**
+
+This is the most important risk-management improvement.
+
+Your first trade:
+
+| Parameter          | Value     |
+| ------------------ | --------- |
+| Daily loss limit   | ₹1,200    |
+| Realized net loss  | ₹1,085.25 |
+| Remaining headroom | ₹114.75   |
+| Loss utilization   | 90.44%    |
+
+Now consider the reported entry and SL:
+
+\\[ (101.35-85.54)\times65 = ₹1,027.65 \\]
+
+This is the approximate initial premium-based risk before charges and slippage.
+
+The actual net loss was ₹1,085.25.
+
+A second similar trade could easily exceed the daily loss cap.
+
+### **Required implementation logic**
+
+```
+remaining_headroom = DAILY_LOSS_CAP + daily_net_pnlif remaining_headroom <= 0:    halt_new_entries()elif estimated_trade_risk >= remaining_headroom:    halt_new_entries()else:    allow_entry_check()
+```
+
+Here `daily_net_pnl` is negative after a loss.
+
+For production implementation, `estimated_trade_risk` should include:
+
+- Entry-to-stop premium risk.
+- Lot quantity.
+- Expected charges.
+- A conservative slippage allowance.
+
+Also, actual realized P&L must be reconciled with broker fills.
+
+**Important:** If the existing daily kill-switch only checks realized losses after a trade closes, that is not sufficient. It must prevent a new trade whose planned risk can breach the remaining allowance.
+
+# **3. Liquidity VWAP – should we modify anything?**
+
+My recommendation is unchanged.
+
+Keep existing engine unchanged
+
+The proposed report says:
+
+- 11:30 AM transition to fresh fractal marking.
+- FSH/FSL levels for the afternoon sweep window.
+- 13:30–14:45 afternoon sweep opportunity.
+
+This is consistent with the documented operating schedule.
+
+For the optional 11:35 AM check:
+
+```
+tmux capture-pane -pt algo_sess0:liq_vwap -S -10
+```
+
+Check whether the engine continues normally and starts marking new swings.
+
+Do not modify `live_runner.py` merely because the other two engines need fixes.
+
+# **4. Final locked EOD implementation specification**
+
+I recommend treating the following as the approved scope for the next code-maintenance session.
+
+| Priority | File                            | Change                                      | Acceptance criteria                                      |
+| -------- | ------------------------------- | ------------------------------------------- | -------------------------------------------------------- |
+| P1       | `equity_intraday/engine.py`     | Freeze Box timestamp and locking correction | No range changes after 11:00                             |
+| P1       | `options_momentum/engine.py`    | Premium capital validation at order trigger | Never exceed ₹5,500/lot                                  |
+| P1       | `options_momentum/engine.py`    | Daily risk headroom guard                   | Reject trade if planned risk exceeds remaining allowance |
+| P2       | `liquidity_vwap/live_runner.py` | No strategy changes                         | Existing behaviour preserved                             |
+
+## **5. Required testing before deployment**
+
+Don't directly modify the production-running version and immediately restart.
+
+Run these tests after market close:
+
+| Test                             | Expected result                                 |
+| -------------------------------- | ----------------------------------------------- |
+| Equity candles before 11:00      | Base High/Low calculated                        |
+| Equity candles after 11:00       | Base remains locked                             |
+| Option premium ₹84.00            | Capital check passes                            |
+| Option premium ₹84.63            | Capital check rejects                           |
+| Daily loss -₹1,085.25; risk ₹100 | Reject if all-in estimated risk exceeds ₹114.75 |
+| Daily loss -₹1,085.25; risk ₹150 | Reject                                          |
+| Daily loss -₹1,200               | Halt all new entries                            |
+| Liquidity VWAP regression        | Existing logic unchanged                        |
+
+Also test restart/recovery behaviour: a restarted Equity engine must not accidentally rebuild a different Freeze Box after 11:00.
+
+# **6. My final recommendation**
+
+## **SwingPilot – EOD decision**
+
+Approved scope for code audit
+
+**Fix after market close:**
+
+1. Equity Freeze Box locking.
+2. Options capital ceiling.
+3. Options daily risk headroom.
+
+**Keep unchanged:**
+
+- Liquidity VWAP strategy.
+- Existing sweep/reclaim logic.
+- Existing entry indicators and time windows.
+- Overall three-engine architecture.
+
+One last precaution: the evidence establishes the reported symptoms, but the exact root causes still need confirmation from the current source code and timestamped logs. Don't assume these are already proven code defects.
+
+**My suggested next step:** After 3:30 PM IST, take a backup of the current Git branch and share these three files:
+
+```
+engines/equity_intraday/engine.py
+engines/options_momentum/engine.py
+engines/liquidity_vwap/live_runner.py
+```
+
+I can then prepare a line-by-line source-code audit, exact correction plan, regression tests and implementation instructions without redesigning SwingPilot or disturbing the existing Liquidity VWAP strategy.
+---
 Both engines are executing cleanly with zero rate-limit issues, though there are two specific behaviors in the logs worth noting:
 
 ### 1. Options Engine (`algo_sess0:options`) — Entry & Stop-Loss Review
